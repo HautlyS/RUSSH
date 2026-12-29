@@ -65,7 +65,7 @@ pub struct SessionProfile {
 /// - Using `PublicKey` or `Agent` authentication instead
 /// - Storing passwords in a secure keyring/credential manager
 /// - Prompting for passwords at runtime rather than storing them
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub enum AuthConfig {
     /// Password authentication
     ///
@@ -85,6 +85,30 @@ pub enum AuthConfig {
     },
     /// SSH Agent authentication (RECOMMENDED)
     Agent,
+}
+
+// Manual Debug so a stored password never ends up in logs via
+// `{:?}` on a profile. Serialization intentionally retains it (that is the
+// on-disk profile format); the file is written with 0600 permissions and
+// exports strip it — see `session::manager`.
+impl std::fmt::Debug for AuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AuthConfig::Password { password } => f
+                .debug_struct("Password")
+                .field("password", &password.as_ref().map(|_| "[REDACTED]"))
+                .finish(),
+            AuthConfig::PublicKey {
+                key_path,
+                encrypted,
+            } => f
+                .debug_struct("PublicKey")
+                .field("key_path", key_path)
+                .field("encrypted", encrypted)
+                .finish(),
+            AuthConfig::Agent => write!(f, "Agent"),
+        }
+    }
 }
 
 impl AuthConfig {
@@ -345,6 +369,19 @@ mod tests {
         let mut incomplete = complete.clone();
         incomplete.name = String::new();
         assert!(!incomplete.is_complete());
+    }
+
+    #[test]
+    fn auth_config_debug_redacts_password() {
+        let profile = SessionProfile::new(
+            "Server".to_string(),
+            "host.com".to_string(),
+            "user".to_string(),
+        )
+        .with_auth(AuthConfig::Password {
+            password: Some("hunter2-secret".to_string()),
+        });
+        assert!(!format!("{:?}", profile).contains("hunter2-secret"));
     }
 
     #[test]

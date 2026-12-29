@@ -1,13 +1,27 @@
 //! Secure Channel implementation following OCKAM principles
 //!
 //! This module provides end-to-end encrypted secure channels with:
-//! - Mutual authentication between peers
 //! - Key agreement using X25519 Diffie-Hellman
-//! - Message encryption using AES-256-GCM
+//! - Message encryption using AES-256-GCM (counter and sender bound as AAD)
 //! - BLAKE3 for key derivation and integrity
 //! - Replay protection with sliding window
+//!
+//! # Authentication warning
+//!
+//! Identities here are *ephemeral*: an identity is just the hash of the
+//! ephemeral X25519 public key used for this channel, and the handshake
+//! verifies that the claimed identity matches that key (so a peer cannot
+//! claim someone else's identifier while using its own key). There is no
+//! long-term identity key, signature, or trust-on-first-use pinning, so this
+//! does **not** provide mutual authentication against an active
+//! man-in-the-middle, who can simply present its own ephemeral identity.
+//! Callers that need peer authentication must compare
+//! [`Identity::identifier_hex`] out of band (or pin it) before trusting a
+//! channel, or run this inside an already-authenticated transport.
 
-use crate::encryption::cipher::{decrypt, encrypt, EncryptedMessage, EncryptionKey, KEY_SIZE};
+use crate::encryption::cipher::{
+    decrypt_with_aad, encrypt_with_aad, EncryptedMessage, EncryptionKey, KEY_SIZE,
+};
 use crate::encryption::hash::{hash_data, ContentHash};
 use crate::error::EncryptionError;
 use ring::agreement::{self, EphemeralPrivateKey, UnparsedPublicKey, X25519};
@@ -89,9 +103,19 @@ impl<'de> Deserialize<'de> for Identity {
         let mut public_key = [0u8; PUBLIC_KEY_SIZE];
         public_key.copy_from_slice(&public_key_bytes);
 
+        // The identifier is defined as the hash of the public key; never
+        // trust a serialized identifier that does not match, or a peer could
+        // claim another identity's identifier for its own key.
+        let identifier = hash_data(&public_key);
+        if identifier != helper.identifier {
+            return Err(serde::de::Error::custom(
+                "Identity identifier does not match public key",
+            ));
+        }
+
         Ok(Self {
             public_key,
-            identifier: helper.identifier,
+            identifier,
         })
     }
 }
@@ -214,6 +238,21 @@ impl ReplayWindow {
         }
     }
 
+    /// Check whether a counter would be accepted, without marking it.
+    ///
+    /// Used before AEAD decryption so that forged messages cannot burn
+    /// counters or advance the window (which would DoS the legitimate peer).
+    fn is_valid(&self, counter: u64) -> bool {
+        if counter > self.highest_seen {
+            true
+        } else if self.highest_seen - counter >= REPLAY_WINDOW_SIZE {
+            false
+        } else {
+            let bit_mask = 1u64 << (self.highest_seen - counter);
+            self.bitmap & bit_mask == 0
+        }
+    }
+
     /// Check if a message counter is valid (not a replay) and mark it as seen
     /// Returns true if the message is valid, false if it's a replay
     fn check_and_mark(&mut self, counter: u64) -> bool {
@@ -308,7 +347,10 @@ impl SecureChannel {
     /// Encrypt a message for sending through the channel
     pub fn encrypt(&self, plaintext: &[u8]) -> Result<SecureMessage, EncryptionError> {
         let counter = self.send_counter.fetch_add(1, Ordering::SeqCst);
-        let encrypted = encrypt(&self.encrypt_key, plaintext)?;
+        // Bind the (unencrypted) counter and sender identifier into the AEAD
+        // tag so they cannot be tampered with in transit.
+        let aad = message_aad(counter, &self.local_identity.identifier);
+        let encrypted = encrypt_with_aad(&self.encrypt_key, plaintext, &aad)?;
 
         Ok(SecureMessage {
             encrypted,
@@ -324,7 +366,26 @@ impl SecureChannel {
             return Err(EncryptionError::AuthenticationFailed);
         }
 
-        // Check counter for replay protection using sliding window
+        // Peek at the replay window without marking: only messages that pass
+        // AEAD authentication may advance it. Otherwise an attacker could
+        // send forged messages with large counters and permanently push the
+        // legitimate peer's messages out of the window.
+        {
+            let window = self
+                .replay_window
+                .read()
+                .map_err(|_| EncryptionError::ChannelEstablishment("Lock poisoned".into()))?;
+            if !window.is_valid(message.counter) {
+                return Err(EncryptionError::AuthenticationFailed);
+            }
+        }
+
+        let aad = message_aad(message.counter, &message.sender);
+        let plaintext = decrypt_with_aad(&self.decrypt_key, &message.encrypted, &aad)?;
+
+        // AEAD succeeded: now consume the counter. Re-checking under the
+        // write lock also closes the race between two concurrent deliveries
+        // of the same message.
         {
             let mut window = self
                 .replay_window
@@ -335,7 +396,7 @@ impl SecureChannel {
             }
         }
 
-        decrypt(&self.decrypt_key, &message.encrypted)
+        Ok(plaintext)
     }
 }
 
@@ -348,6 +409,35 @@ pub struct SecureMessage {
     pub counter: u64,
     /// Sender's identifier
     pub sender: ContentHash,
+}
+
+/// Additional authenticated data binding a message's header to its ciphertext.
+fn message_aad(counter: u64, sender: &ContentHash) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(24 + 8 + 32);
+    aad.extend_from_slice(b"russh-secure-channel-v1");
+    aad.extend_from_slice(&counter.to_be_bytes());
+    aad.extend_from_slice(sender.as_bytes());
+    aad
+}
+
+/// Verify that a peer's claimed identity is actually bound to the ephemeral
+/// key it presented for key agreement.
+///
+/// Without this, a peer could copy a victim's `Identity` (public key +
+/// identifier) into its handshake while agreeing keys with its own ephemeral
+/// key, and the channel would report the victim as the peer.
+fn validate_peer_identity(
+    peer_public_key: &[u8; PUBLIC_KEY_SIZE],
+    peer_identity: &Identity,
+) -> Result<(), EncryptionError> {
+    if peer_identity.public_key != *peer_public_key
+        || peer_identity.identifier != hash_data(&peer_identity.public_key)
+    {
+        return Err(EncryptionError::ChannelEstablishment(
+            "Peer identity does not match its handshake public key".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Handshake message for establishing a secure channel
@@ -417,6 +507,8 @@ impl SecureChannelBuilder {
             }
         };
 
+        validate_peer_identity(&peer_public_key, &peer_identity)?;
+
         // Create response message
         let response = HandshakeMessage::Response {
             public_key: *self.local_keypair.public_key(),
@@ -459,6 +551,8 @@ impl SecureChannelBuilder {
                 ))
             }
         };
+
+        validate_peer_identity(&peer_public_key, &peer_identity)?;
 
         // Perform key agreement
         let shared_secret = self.local_keypair.agree(&peer_public_key)?;
@@ -677,5 +771,82 @@ mod tests {
         assert!(responder_channel.decrypt(&msg1).is_err());
         assert!(responder_channel.decrypt(&msg2).is_err());
         assert!(responder_channel.decrypt(&msg3).is_err());
+    }
+
+    fn established_pair() -> (SecureChannel, SecureChannel) {
+        let initiator_builder = SecureChannelBuilder::new().unwrap();
+        let init_msg = initiator_builder.create_init_message();
+        let responder_builder = SecureChannelBuilder::new().unwrap();
+        let (responder_channel, response_msg) = responder_builder.process_init(init_msg).unwrap();
+        let initiator_channel = initiator_builder.process_response(response_msg).unwrap();
+        (initiator_channel, responder_channel)
+    }
+
+    #[test]
+    fn forged_message_cannot_burn_replay_window() {
+        let (initiator_channel, responder_channel) = established_pair();
+        let genuine = initiator_channel.encrypt(b"genuine").unwrap();
+
+        // Attacker replays the ciphertext header with a huge counter and a
+        // corrupted payload. This must fail AEAD *and* must not advance the
+        // replay window past the genuine message's counter.
+        let mut forged = genuine.clone();
+        forged.counter = u64::MAX - 1;
+        if let Some(byte) = forged.encrypted.ciphertext.first_mut() {
+            *byte ^= 0xFF;
+        }
+        assert!(responder_channel.decrypt(&forged).is_err());
+
+        // The genuine message is still accepted afterwards.
+        assert_eq!(
+            responder_channel.decrypt(&genuine).unwrap(),
+            b"genuine".to_vec()
+        );
+    }
+
+    #[test]
+    fn tampered_counter_fails_aad_and_does_not_consume_counter() {
+        let (initiator_channel, responder_channel) = established_pair();
+        let genuine = initiator_channel.encrypt(b"hello").unwrap();
+
+        // Same ciphertext, counter bumped: the counter is bound as AAD.
+        let mut tampered = genuine.clone();
+        tampered.counter += 1;
+        assert!(responder_channel.decrypt(&tampered).is_err());
+
+        // Genuine message still decrypts (its counter was not consumed).
+        assert_eq!(
+            responder_channel.decrypt(&genuine).unwrap(),
+            b"hello".to_vec()
+        );
+    }
+
+    #[test]
+    fn handshake_identity_must_match_handshake_key() {
+        // Attacker presents its own ephemeral key but a victim's identity.
+        let victim_builder = SecureChannelBuilder::new().unwrap();
+        let victim_identity = victim_builder.local_identity().clone();
+
+        let attacker_builder = SecureChannelBuilder::new().unwrap();
+        let forged_init = HandshakeMessage::Init {
+            public_key: *attacker_builder.local_keypair.public_key(),
+            identity: victim_identity,
+        };
+
+        let responder_builder = SecureChannelBuilder::new().unwrap();
+        assert!(responder_builder.process_init(forged_init).is_err());
+    }
+
+    #[test]
+    fn identity_deserialization_rejects_mismatched_identifier() {
+        let keypair = KeyPair::generate().unwrap();
+        let identity = keypair.identity();
+        let json = serde_json::to_string(&identity).unwrap();
+        let forged = json.replace(
+            &identity.identifier_hex(),
+            &"00".repeat(32),
+        );
+        assert_ne!(json, forged);
+        assert!(serde_json::from_str::<Identity>(&forged).is_err());
     }
 }

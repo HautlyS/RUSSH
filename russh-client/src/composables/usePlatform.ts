@@ -44,7 +44,7 @@ export function usePlatform() {
   const isAndroid = computed(() => platform.value === 'android');
 
   async function detectPlatform() {
-    isTauri.value = typeof window !== 'undefined' && '__TAURI__' in window;
+    isTauri.value = typeof window !== 'undefined' && ('__TAURI_INTERNALS__' in window || '__TAURI__' in window);
 
     if (isTauri.value) {
       try {

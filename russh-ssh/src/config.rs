@@ -159,7 +159,12 @@ impl ReconnectionStrategy {
 }
 
 /// SSH authentication method
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// `Debug` and `Serialize` redact the password/passphrase: a serialized
+/// config must never contain the secret. (Deserializing such output yields
+/// the literal `"[REDACTED]"`, so do not use serialization to persist
+/// credentials — use a keyring.)
+#[derive(Clone, Deserialize)]
 pub enum AuthMethod {
     /// Password-based authentication
     Password(String),
@@ -172,6 +177,57 @@ pub enum AuthMethod {
     },
     /// SSH agent authentication
     Agent,
+}
+
+impl std::fmt::Debug for AuthMethod {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AuthMethod::Password(_) => f
+                .debug_tuple("Password")
+                .field(&"[REDACTED]")
+                .finish(),
+            AuthMethod::PublicKey {
+                key_path,
+                passphrase,
+            } => f
+                .debug_struct("PublicKey")
+                .field("key_path", key_path)
+                .field(
+                    "passphrase",
+                    &passphrase.as_ref().map(|_| "[REDACTED]"),
+                )
+                .finish(),
+            AuthMethod::Agent => write!(f, "Agent"),
+        }
+    }
+}
+
+impl Serialize for AuthMethod {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::{SerializeStructVariant, Serializer as _};
+        match self {
+            AuthMethod::Password(_) => {
+                serializer.serialize_newtype_variant("AuthMethod", 0, "Password", "[REDACTED]")
+            }
+            AuthMethod::PublicKey {
+                key_path,
+                passphrase,
+            } => {
+                let mut state =
+                    serializer.serialize_struct_variant("AuthMethod", 1, "PublicKey", 2)?;
+                state.serialize_field("key_path", key_path)?;
+                state.serialize_field(
+                    "passphrase",
+                    &passphrase.as_ref().map(|_| "[REDACTED]"),
+                )?;
+                state.end()
+            }
+            AuthMethod::Agent => serializer.serialize_unit_variant("AuthMethod", 2, "Agent"),
+        }
+    }
 }
 
 /// SSH session configuration
@@ -344,5 +400,26 @@ mod tests {
         assert_eq!(config.port, deserialized.port);
         assert_eq!(config.username, deserialized.username);
         assert_eq!(config.timeout, deserialized.timeout);
+    }
+
+    #[test]
+    fn secrets_redacted_in_debug_and_serialize() {
+        let config = SshConfig::with_password("host.com", 22, "user", "hunter2-secret");
+        assert!(!format!("{:?}", config).contains("hunter2-secret"));
+        let json = serde_json::to_string(&config).unwrap();
+        assert!(!json.contains("hunter2-secret"), "serialized: {json}");
+        assert!(json.contains("[REDACTED]"));
+
+        let key_config = SshConfig::with_key(
+            "host.com",
+            22,
+            "user",
+            "/home/user/.ssh/id_ed25519",
+            Some("passphrase-secret".to_string()),
+        );
+        assert!(!format!("{:?}", key_config).contains("passphrase-secret"));
+        assert!(!serde_json::to_string(&key_config)
+            .unwrap()
+            .contains("passphrase-secret"));
     }
 }

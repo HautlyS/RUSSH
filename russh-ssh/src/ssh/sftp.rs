@@ -175,9 +175,43 @@ impl SshClient {
     }
 }
 
-/// Escape shell special characters
+/// Escape a path for safe interpolation into a remote shell command.
+///
+/// Single-quoting neutralises shell metacharacters, but a quoted argument
+/// that starts with `-` is still parsed as an option by commands such as
+/// `rm`, `cat`, `mv` or `ls` (option injection: e.g. a file named
+/// `-rf`-style flags, or `--output=...`). Prefixing relative dash-leading
+/// paths with `./` keeps them referring to the same file while making them
+/// unambiguous operands. This works for every command used here, including
+/// ones without a portable `--` separator (e.g. `test`, BSD `stat`).
 fn shell_escape(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
+    let path = if s.starts_with('-') {
+        format!("./{}", s)
+    } else {
+        s.to_string()
+    };
+    format!("'{}'", path.replace('\'', "'\\''"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shell_escape;
+
+    #[test]
+    fn shell_escape_quotes_metacharacters() {
+        assert_eq!(shell_escape("/tmp/a b; rm -rf /"), "'/tmp/a b; rm -rf /'");
+        assert_eq!(shell_escape("it's"), "'it'\\''s'");
+    }
+
+    #[test]
+    fn shell_escape_neutralises_leading_dash() {
+        assert_eq!(shell_escape("-rf"), "'./-rf'");
+        assert_eq!(shell_escape("--output=/tmp/x"), "'./--output=/tmp/x'");
+        assert_eq!(shell_escape("-"), "'./-'");
+        // Absolute and ordinary relative paths are unchanged.
+        assert_eq!(shell_escape("/-rf"), "'/-rf'");
+        assert_eq!(shell_escape("dir/-rf"), "'dir/-rf'");
+    }
 }
 
 /// Parse ls -la output into file entries

@@ -41,17 +41,22 @@ jobs:
       version: ${{ needs.prepare.outputs.version }}
     secrets: inherit
 
-  build-mobile:
+  # There is no _build-mobile.yml; Android and iOS have their own
+  # reusable workflows. _build-ios.yml declares no workflow_call inputs.
+  build-android:
     needs: prepare
-    uses: ./.github/workflows/_build-mobile.yml
+    uses: ./.github/workflows/_build-android.yml
     with:
       version: ${{ needs.prepare.outputs.version }}
-      sign_ios: true
+
+  build-ios:
+    needs: prepare
+    uses: ./.github/workflows/_build-ios.yml
     secrets: inherit
 
   publish:
     name: Publish
-    needs: [prepare, build-desktop, build-mobile]
+    needs: [prepare, build-desktop, build-android, build-ios]
     runs-on: ubuntu-latest
     if: always() && needs.prepare.result == 'success'
     steps:

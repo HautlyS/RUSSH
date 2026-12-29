@@ -147,9 +147,29 @@ impl VirtualFs {
         }
         .ok_or_else(|| VdfsError::NotFound(normalized.clone()))?;
 
-        // Remove chunks (if not referenced elsewhere - simplified: always remove)
-        for chunk_id in &metadata.chunks {
-            self.chunks.remove(chunk_id).await;
+        // Chunks are content-addressed and deduplicated, so the same chunk
+        // may be referenced by other files. Only remove chunks that no
+        // remaining file references, or deleting one file would corrupt
+        // every other file sharing its content.
+        let orphaned_chunks: Vec<_> = {
+            let sync = self.sync.read().await;
+            metadata
+                .chunks
+                .iter()
+                .filter(|&chunk_id| {
+                    !sync.state().list_files().iter().any(|other| {
+                        other.path != normalized && other.chunks.contains(chunk_id)
+                    })
+                })
+                .cloned()
+                .collect()
+        };
+        // Deduplicate (a chunk may occur several times in the deleted file).
+        let mut seen = std::collections::HashSet::new();
+        for chunk_id in orphaned_chunks {
+            if seen.insert(chunk_id) {
+                self.chunks.remove(&chunk_id).await;
+            }
         }
 
         // Update sync state
@@ -292,6 +312,25 @@ mod tests {
 
         fs.delete(Path::new("to_delete.txt")).await.unwrap();
         assert!(!fs.exists(Path::new("to_delete.txt")).await);
+    }
+
+    #[tokio::test]
+    async fn delete_keeps_chunks_shared_with_other_files() {
+        let fs = VirtualFs::new("test-node".to_string(), PathBuf::from("/vfs"));
+
+        // Identical content => identical (deduplicated) chunks.
+        fs.write(Path::new("a.txt"), b"shared content").await.unwrap();
+        fs.write(Path::new("b.txt"), b"shared content").await.unwrap();
+
+        fs.delete(Path::new("a.txt")).await.unwrap();
+
+        // b.txt must still be readable after a.txt is deleted.
+        let read_data = fs.read(Path::new("b.txt")).await.unwrap();
+        assert_eq!(read_data, b"shared content");
+
+        // Deleting the last reference removes the chunks.
+        fs.delete(Path::new("b.txt")).await.unwrap();
+        assert_eq!(fs.stats().await.chunk_count, 0);
     }
 
     #[tokio::test]

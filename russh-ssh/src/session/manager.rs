@@ -6,7 +6,7 @@
 //! - Requirement 8.3: Session management
 //! - Requirement 8.4: Session persistence
 
-use super::profile::SessionProfile;
+use super::profile::{AuthConfig, SessionProfile};
 use crate::error::SessionError;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -249,7 +249,7 @@ impl SessionManager {
         let json = serde_json::to_string_pretty(&profiles_vec)
             .map_err(|e| SessionError::Serialization(e.to_string()))?;
 
-        tokio::fs::write(path, json).await?;
+        write_private_file(path, &json)?;
         Ok(())
     }
 
@@ -289,7 +289,11 @@ impl SessionManager {
 
         let count = profiles_vec.len();
         let mut profiles = self.profiles.write().await;
-        for profile in profiles_vec {
+        for mut profile in profiles_vec {
+            // Always assign a fresh ID: reusing the imported ID would let an
+            // import silently overwrite an existing profile (and, in the
+            // desktop client, inherit its keyring-stored password).
+            profile.id = Uuid::new_v4();
             profiles.insert(profile.id, profile);
         }
 
@@ -297,17 +301,51 @@ impl SessionManager {
     }
 
     /// Export profiles to a file
+    ///
+    /// Stored passwords are stripped from exports: an export is meant to be
+    /// shared/moved between machines and must not carry plaintext secrets.
     pub async fn export(&self, path: &Path) -> Result<usize, SessionError> {
         let profiles = self.profiles.read().await;
-        let profiles_vec: Vec<&SessionProfile> = profiles.values().collect();
+        let profiles_vec: Vec<SessionProfile> = profiles
+            .values()
+            .map(|profile| {
+                let mut profile = profile.clone();
+                if let AuthConfig::Password { password } = &mut profile.auth {
+                    *password = None;
+                }
+                profile
+            })
+            .collect();
         let count = profiles_vec.len();
 
         let json = serde_json::to_string_pretty(&profiles_vec)
             .map_err(|e| SessionError::Serialization(e.to_string()))?;
 
-        tokio::fs::write(path, json).await?;
+        write_private_file(path, &json)?;
         Ok(count)
     }
+}
+
+/// Write a file that may contain plaintext credentials, restricting it to
+/// owner-only access (0600) on Unix. Permissions are set at creation time
+/// (not after writing) and re-applied in case the file already existed with
+/// wider permissions.
+fn write_private_file(path: &Path, contents: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(contents.as_bytes())
 }
 
 impl Default for SessionManager {
@@ -398,6 +436,43 @@ mod tests {
         let dev_profiles = manager.search_by_tag("dev").await;
         assert_eq!(dev_profiles.len(), 1);
         assert_eq!(dev_profiles[0].name, "Dev Server");
+    }
+
+    #[tokio::test]
+    async fn export_strips_passwords_import_assigns_new_ids() {
+        let manager = SessionManager::new();
+        let profile = SessionProfile::new(
+            "Test".to_string(),
+            "host.com".to_string(),
+            "user".to_string(),
+        )
+        .with_auth(AuthConfig::Password {
+            password: Some("hunter2-secret".to_string()),
+        });
+        let original_id = profile.id;
+        manager.add_profile(profile).await;
+
+        let path = std::env::temp_dir().join(format!("russh-export-{}.json", Uuid::new_v4()));
+        manager.export(&path).await.unwrap();
+        let exported = std::fs::read_to_string(&path).unwrap();
+        assert!(!exported.contains("hunter2-secret"), "exported: {exported}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        // Importing (even into a manager that already has the profile) must
+        // not reuse the exported ID.
+        let imported = SessionManager::new();
+        imported.import(&path).await.unwrap();
+        let profiles = imported.list_profiles().await;
+        assert_eq!(profiles.len(), 1);
+        assert_ne!(profiles[0].id, original_id);
+
+        std::fs::remove_file(&path).ok();
     }
 
     #[tokio::test]

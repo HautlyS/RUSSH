@@ -395,18 +395,7 @@ impl AppState {
     ) -> Result<(), AppError> {
         let path = self.data_dir.join("profiles.json");
         let content = serde_json::to_string_pretty(profiles)?;
-        std::fs::write(&path, content)?;
-
-        // Set secure file permissions on Unix
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let metadata = std::fs::metadata(&path)?;
-            let mut permissions = metadata.permissions();
-            permissions.set_mode(0o600); // rw-------
-            std::fs::set_permissions(&path, permissions)?;
-        }
-
+        write_private_file(&path, &content)?;
         Ok(())
     }
 
@@ -432,10 +421,10 @@ impl AppState {
 
         let mut profiles = self.profiles.write().await;
         for mut profile in import_profiles {
-            let id = profile
-                .id
-                .clone()
-                .unwrap_or_else(|| Uuid::new_v4().to_string());
+            // Always assign a fresh ID. Reusing the imported ID would let an
+            // import overwrite an existing profile and inherit the password
+            // stored in the OS keyring under that ID.
+            let id = Uuid::new_v4().to_string();
             profile.id = Some(id.clone());
             profiles.insert(id, profile);
         }
@@ -463,16 +452,7 @@ impl AppState {
         if !snapshots.is_empty() {
             let path = self.data_dir.join("active_sessions.json");
             let content = serde_json::to_string_pretty(&snapshots)?;
-            std::fs::write(&path, content)?;
-
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let metadata = std::fs::metadata(&path)?;
-                let mut permissions = metadata.permissions();
-                permissions.set_mode(0o600);
-                std::fs::set_permissions(&path, permissions)?;
-            }
+            write_private_file(&path, &content)?;
         }
 
         Ok(())
@@ -590,6 +570,28 @@ impl AppState {
         let sessions = self.stream_sessions.read().await;
         sessions.keys().cloned().collect()
     }
+}
+
+/// Write a file restricted to owner-only access (0600) on Unix, setting the
+/// mode at creation time rather than after the contents are on disk (and
+/// re-applying it if the file already existed with wider permissions).
+fn write_private_file(path: &std::path::Path, contents: &str) -> Result<(), AppError> {
+    use std::io::Write as _;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(contents.as_bytes())?;
+    Ok(())
 }
 
 impl Default for AppState {

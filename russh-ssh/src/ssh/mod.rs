@@ -59,7 +59,7 @@ pub enum HostKeyCheck {
 }
 
 /// SSH authentication method
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum AuthMethod {
     /// Password authentication
     Password(String),
@@ -72,4 +72,28 @@ pub enum AuthMethod {
     },
     /// SSH Agent authentication
     Agent,
+}
+
+// Manual Debug so passwords/passphrases never end up in logs.
+impl std::fmt::Debug for AuthMethod {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AuthMethod::Password(_) => f
+                .debug_tuple("Password")
+                .field(&"[REDACTED]")
+                .finish(),
+            AuthMethod::PublicKey {
+                key_path,
+                passphrase,
+            } => f
+                .debug_struct("PublicKey")
+                .field("key_path", key_path)
+                .field(
+                    "passphrase",
+                    &passphrase.as_ref().map(|_| "[REDACTED]"),
+                )
+                .finish(),
+            AuthMethod::Agent => write!(f, "Agent"),
+        }
+    }
 }
