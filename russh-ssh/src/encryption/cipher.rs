@@ -199,6 +199,17 @@ impl NonceSequence for SingleNonce {
 ///
 /// Returns an EncryptedMessage containing the ciphertext, nonce, and plaintext hash.
 pub fn encrypt(key: &EncryptionKey, plaintext: &[u8]) -> Result<EncryptedMessage, EncryptionError> {
+    encrypt_with_aad(key, plaintext, &[])
+}
+
+/// Encrypt plaintext using AES-256-GCM, binding `aad` as additional
+/// authenticated data. Decryption with different AAD will fail, which lets
+/// callers authenticate unencrypted header fields (e.g. a message counter).
+pub fn encrypt_with_aad(
+    key: &EncryptionKey,
+    plaintext: &[u8],
+    aad: &[u8],
+) -> Result<EncryptedMessage, EncryptionError> {
     let rng = SystemRandom::new();
 
     // Generate random nonce
@@ -219,7 +230,7 @@ pub fn encrypt(key: &EncryptionKey, plaintext: &[u8]) -> Result<EncryptedMessage
     // Encrypt in place
     let mut ciphertext = plaintext.to_vec();
     sealing_key
-        .seal_in_place_append_tag(Aad::empty(), &mut ciphertext)
+        .seal_in_place_append_tag(Aad::from(aad), &mut ciphertext)
         .map_err(|_| EncryptionError::Encryption("Encryption failed".into()))?;
 
     Ok(EncryptedMessage {
@@ -236,6 +247,16 @@ pub fn decrypt(
     key: &EncryptionKey,
     message: &EncryptedMessage,
 ) -> Result<Vec<u8>, EncryptionError> {
+    decrypt_with_aad(key, message, &[])
+}
+
+/// Decrypt a message that was encrypted with [`encrypt_with_aad`], verifying
+/// that `aad` matches the AAD used at encryption time.
+pub fn decrypt_with_aad(
+    key: &EncryptionKey,
+    message: &EncryptedMessage,
+    aad: &[u8],
+) -> Result<Vec<u8>, EncryptionError> {
     // Create opening key
     let unbound_key = UnboundKey::new(&aead::AES_256_GCM, key.as_bytes())
         .map_err(|_| EncryptionError::Decryption)?;
@@ -246,7 +267,7 @@ pub fn decrypt(
     // Decrypt in place
     let mut plaintext = message.ciphertext.clone();
     let decrypted = opening_key
-        .open_in_place(Aad::empty(), &mut plaintext)
+        .open_in_place(Aad::from(aad), &mut plaintext)
         .map_err(|_| EncryptionError::Decryption)?;
 
     // Verify plaintext hash
@@ -417,5 +438,18 @@ mod tests {
         // Verify we can still decrypt
         let decrypted = decrypt(&key, &deserialized).unwrap();
         assert_eq!(plaintext.as_slice(), decrypted.as_slice());
+    }
+
+    #[test]
+    fn aad_is_authenticated() {
+        let key = EncryptionKey::generate().unwrap();
+        let encrypted = encrypt_with_aad(&key, b"payload", b"counter=7").unwrap();
+        assert_eq!(
+            decrypt_with_aad(&key, &encrypted, b"counter=7").unwrap(),
+            b"payload"
+        );
+        // Tampered header (different AAD) must fail authentication.
+        assert!(decrypt_with_aad(&key, &encrypted, b"counter=8").is_err());
+        assert!(decrypt(&key, &encrypted).is_err());
     }
 }

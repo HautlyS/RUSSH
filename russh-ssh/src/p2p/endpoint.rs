@@ -15,7 +15,7 @@ use tokio::sync::RwLock;
 pub const RUSSH_ALPN: &[u8] = b"russh/1";
 
 /// Configuration for the P2P endpoint
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct P2PConfig {
     /// Secret key for node identity (generated if not provided)
     pub secret_key: Option<SecretKey>,
@@ -25,6 +25,21 @@ pub struct P2PConfig {
     pub enable_discovery: bool,
     /// Custom ALPN protocols (russh/1 is always included)
     pub alpns: Vec<Vec<u8>>,
+}
+
+// Manual Debug so the node secret key never ends up in logs.
+impl std::fmt::Debug for P2PConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("P2PConfig")
+            .field(
+                "secret_key",
+                &self.secret_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("relay_mode", &self.relay_mode)
+            .field("enable_discovery", &self.enable_discovery)
+            .field("alpns", &self.alpns)
+            .finish()
+    }
 }
 
 /// Relay mode configuration

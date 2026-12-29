@@ -23,7 +23,7 @@ const { isNoiseEnabled } = useVisualEffects();
 useKeyboard();
 
 const sidebarCollapsed = ref(false);
-const isTauri = typeof window !== 'undefined' && '__TAURI__' in window;
+const isTauri = typeof window !== 'undefined' && ('__TAURI_INTERNALS__' in window || '__TAURI__' in window);
 const isLandingPage = computed(() => route.name === 'home' && !isTauri);
 
 const pixelColors = ['#00ff88', '#00ffff', '#ff6b9d', '#b967ff', '#fffb00'];

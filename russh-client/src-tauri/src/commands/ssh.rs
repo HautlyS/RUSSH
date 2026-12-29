@@ -11,7 +11,7 @@ use crate::error::AppError;
 use crate::state::{AppState, SessionState};
 
 /// Connection request from frontend
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectionRequest {
     pub host: String,
@@ -21,6 +21,24 @@ pub struct ConnectionRequest {
     pub password: Option<String>,
     pub key_path: Option<String>,
     pub key_passphrase: Option<String>,
+}
+
+// Manual Debug so the password/passphrase never end up in logs.
+impl std::fmt::Debug for ConnectionRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectionRequest")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("auth_type", &self.auth_type)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("key_path", &self.key_path)
+            .field(
+                "key_passphrase",
+                &self.key_passphrase.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 /// Connection response to frontend

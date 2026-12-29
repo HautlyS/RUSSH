@@ -210,6 +210,10 @@ pub enum ForwardError {
     #[error("Forward not found: {0}")]
     NotFound(String),
 
+    /// Invalid forward configuration (e.g. unsafe host or zero port)
+    #[error("Invalid forward configuration: {0}")]
+    InvalidConfig(String),
+
     /// SSH error
     #[error("SSH error: {0}")]
     Ssh(#[from] SshError),
